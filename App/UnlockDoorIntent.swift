@@ -25,7 +25,7 @@ struct UnlockDoorIntent: AppIntent {
             door.recordShortcutEvent("本次开门已完成")
             return .result(dialog: IntentDialog(stringLiteral: message))
         } catch {
-            door.recordShortcutEvent("本次开门未成功：\(error.localizedDescription)")
+            door.recordShortcutEvent("本次开门提示：\(error.localizedDescription)")
             throw error
         }
     }

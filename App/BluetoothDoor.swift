@@ -45,6 +45,8 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
     private var backgroundOperation = false
     private var requestDeadline: ContinuousClock.Instant?
     private var requestStarted: ContinuousClock.Instant?
+    private var recoveryScanID: UUID?
+    private var lastCommunication: ContinuousClock.Instant?
     private var timingMark: ContinuousClock.Instant?
     private var completion: ((Result<String, Error>) -> Void)?
     private var requestID: UUID?
@@ -363,13 +365,14 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         UserDefaults.standard.set(persistedLog, forKey: "recentDoorDiagnostics")
     }
 
+    private func milliseconds(_ duration: Duration) -> Double {
+        let parts = duration.components
+        return Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1_000_000_000_000_000
+    }
+
     private func markTiming(_ label: String) {
         let now = ContinuousClock().now
         guard let started = requestStarted, let previous = timingMark else { return }
-        func milliseconds(_ duration: Duration) -> Double {
-            let parts = duration.components
-            return Double(parts.seconds) * 1000 + Double(parts.attoseconds) / 1_000_000_000_000_000
-        }
         append(String(format: "耗时：%@ %.0f 毫秒；累计 %.0f 毫秒；%@", label,
                       milliseconds(previous.duration(to: now)), milliseconds(started.duration(to: now)), connectionRoute))
         timingMark = now
@@ -449,6 +452,8 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
             }
         }
         peripheral = nil; writeCharacteristic = nil; notifyCharacteristic = nil
+        recoveryScanID = nil
+        lastCommunication = nil
         pendingWrite = nil; requestKey = nil; stage = .idle; usingRememberedPeripheral = false
         isBusy = false; lastSucceeded = success; status = message; append(message)
         let callback = completion
@@ -492,7 +497,16 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
     private func scanForDoor() {
         guard requestIsCurrent(), let key else { return }
         stage = .scanning; status = "正在寻找门锁…"; append("正在搜索附近的目标门锁（设备名：\(key.advertisedName)）")
-        central.scanForPeripherals(withServices: [CBUUID(string: DoorProtocol.serviceUUID)],
+        // Background discovery requires a service filter. Only broaden a foreground
+        // retry for the peripheral that just failed a verified cached connection.
+        let broadenScan = recoveryScanID != nil && !backgroundOperation && UIApplication.shared.applicationState == .active
+        if broadenScan {
+            append("前台恢复扫描：同时检查未广播通信服务的已记住门锁")
+        } else {
+            recoveryScanID = nil
+        }
+        let services = broadenScan ? nil : [CBUUID(string: DoorProtocol.serviceUUID)]
+        central.scanForPeripherals(withServices: services,
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         armTimeout(DoorTimeout.scan, message: "未找到目标门锁，请靠近门锁并确认设备已唤醒。")
     }
@@ -522,6 +536,15 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         guard central === self.central, requestIsCurrent(), stage == .scanning, let key else { return }
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? found.name ?? ""
         guard name == key.advertisedName else { return }
+        if let recoveryScanID {
+            let advertised = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+            let overflow = advertisementData[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []
+            let service = CBUUID(string: DoorProtocol.serviceUUID)
+            if !advertised.contains(service) && !overflow.contains(service) {
+                guard found.identifier == recoveryScanID else { return }
+                append("已记住的门锁广播中未见 FFF0，连接后验证通信服务")
+            }
+        }
         append("已找到目标门锁，准备连接（信号读数：\(RSSI) dBm）")
         markTiming("搜索门锁")
         connect(found, remembered: false)
@@ -530,6 +553,7 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
     private func connect(_ found: CBPeripheral, remembered: Bool) {
         guard requestIsCurrent() else { return }
         central.stopScan(); stage = .connecting; peripheral = found; found.delegate = self
+        lastCommunication = nil
         usingRememberedPeripheral = remembered
         status = "正在连接门锁…"
         append(status)
@@ -545,6 +569,7 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
             return
         }
         append("缓存直连未能完成通信：\(reason) 改为搜索附近的门锁。")
+        recoveryScanID = peripheral?.identifier
         connectionRoute = "直连未成功后扫描"
         markTiming("缓存连接尝试")
         if let key, let peripheral {
@@ -582,10 +607,23 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         guard central === self.central else { return }
         if retiringPeripheral === peripheral { central.cancelPeripheralConnection(peripheral); return }
         guard requestIsCurrent(), stage == .connecting, self.peripheral === peripheral else { return }
+        lastCommunication = ContinuousClock().now
         markTiming("蓝牙连接")
         stage = .discoveringServices; status = "已连接，正在准备通信…"; append("已连接门锁，正在准备发送指令和接收回复")
         peripheral.discoverServices([CBUUID(string: DoorProtocol.serviceUUID)])
+        if usingRememberedPeripheral { peripheral.readRSSI() }
         armTimeout(DoorTimeout.discovery, message: "已连接，但通信准备超时，请靠近门锁后重试。", recoverWithScan: true)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard requestIsCurrent(), self.peripheral === peripheral, usingRememberedPeripheral else { return }
+        if let error {
+            append("缓存直连信号读取失败：\(error.localizedDescription)")
+        } else if RSSI.intValue == 127 {
+            append("缓存直连信号读数不可用")
+        } else {
+            append("缓存直连信号读数：\(RSSI) dBm")
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
@@ -606,6 +644,18 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         if retiringPeripheral === peripheral { clearRetiringConnection(); return }
         guard requestIsCurrent(), self.peripheral === peripheral else { return }
         if stage == .disconnectingForScan { continueScanningAfterDisconnect(); return }
+        var diagnostic = "蓝牙断线：阶段 \(stage)，\(appStateDescription)"
+        if let lastCommunication {
+            let elapsed = milliseconds(lastCommunication.duration(to: ContinuousClock().now))
+            diagnostic += String(format: "，距上次蓝牙通信 %.0f 毫秒", elapsed)
+        }
+        if let error {
+            let detail = error as NSError
+            diagnostic += "，错误域 \(detail.domain)，错误码 \(detail.code)，\(detail.localizedDescription)"
+        } else {
+            diagnostic += "，系统未提供错误原因"
+        }
+        append(diagnostic)
         failBluetoothAttempt("门锁连接中断。", disconnected: true)
     }
 
@@ -615,6 +665,7 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         guard let service = peripheral.services?.first(where: { $0.uuid == CBUUID(string: DoorProtocol.serviceUUID) }) else {
             failBluetoothAttempt("门锁未提供所需通信服务（诊断：FFF0）。"); return
         }
+        lastCommunication = ContinuousClock().now
         markTiming("找到通信服务")
         stage = .discoveringCharacteristics
         peripheral.discoverCharacteristics([CBUUID(string: DoorProtocol.writeUUID), CBUUID(string: DoorProtocol.notifyUUID)], for: service)
@@ -631,6 +682,7 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
             failBluetoothAttempt("门锁的指令发送或回复通道不可用（诊断：FFF1/FFF2）。"); return
         }
         append("已找到指令发送和门锁回复通道，正在开启回复接收")
+        lastCommunication = ContinuousClock().now
         markTiming("找到收发通道")
         stage = .subscribing
         peripheral.setNotifyValue(true, for: notifyCharacteristic)
@@ -641,6 +693,7 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         guard error == nil, characteristic.isNotifying, key != nil else {
             failBluetoothAttempt("无法接收门锁回复：\(error?.localizedDescription ?? "门锁未开启回复通道")"); return
         }
+        lastCommunication = ContinuousClock().now
         markTiming("开启回复接收")
         stage = .selecting; status = "正在确认门锁通信…"; append("已开启回复接收，正在向门锁发起通信确认")
         armTimeout(DoorTimeout.select, message: "门锁未回复通信确认，请靠近门锁后重试。", recoverWithScan: true)
@@ -695,6 +748,7 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
         }
         fragmentWatchdog?.cancel(); fragmentWatchdog = nil
         pendingWrite = nil
+        lastCommunication = ContinuousClock().now
         peripheral.writeValue(value, for: characteristic, type: type)
         if command == .unlock {
             let submittedAt = Date()
@@ -714,13 +768,17 @@ final class BluetoothDoor: NSObject, ObservableObject, @preconcurrency CBCentral
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         guard requestIsCurrent(), self.peripheral === peripheral, characteristic === writeCharacteristic else { return }
         if let error { failBluetoothAttempt("蓝牙写入失败：\(error.localizedDescription)") }
-        else { append("蓝牙已确认指令写入，正在等待门锁处理结果；此时尚不能确认开门成功") }
+        else {
+            lastCommunication = ContinuousClock().now
+            append("蓝牙已确认指令写入，正在等待门锁处理结果；此时尚不能确认开门成功")
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard requestIsCurrent(), self.peripheral === peripheral, characteristic === notifyCharacteristic else { return }
         if let error { failBluetoothAttempt("接收失败：\(error.localizedDescription)"); return }
         guard let value = characteristic.value else { return }
+        lastCommunication = ContinuousClock().now
         append("收到门锁回复，\(value.count) 字节")
         if includePacketBytes { append("接收原始字节：\(value.map { String(format: "%02X", $0) }.joined(separator: " "))", persist: false) }
         do {

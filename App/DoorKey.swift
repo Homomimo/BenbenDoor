@@ -142,7 +142,8 @@ enum DoorUnlockPolicy {
 
 enum DoorCompletionText {
     static func message(_ reason: String, submitted: Bool, confirmed: Bool) -> String {
-        submitted && !confirmed ? reason + " 开门指令已提交，未收到门锁最终结果，请先确认现场状态。" : reason
+        guard submitted && !confirmed else { return reason }
+        return "开门结果未知：\(reason) 开门指令已提交，未收到门锁最终结果，请先确认现场状态。"
     }
 }
 
